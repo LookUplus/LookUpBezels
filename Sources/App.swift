@@ -1,0 +1,90 @@
+import AppKit
+import SwiftUI
+@preconcurrency import UserNotifications
+
+@main
+struct LookUpBezelsApp {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = BezelAppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
+
+@MainActor
+private final class BezelAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    private let monitor = MonitorRuntime()
+    private let selection = DashboardSelection()
+    private var window: NSWindow?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+        monitor.start()
+        if !ProcessInfo.processInfo.arguments.contains("--background") { showWindow() }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) { monitor.refreshSystemStatus() }
+
+    func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow()
+        return false
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                           withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        await MainActor.run {
+            selection.activityFilter = nil
+            selection.page = .activity
+            showWindow()
+        }
+    }
+
+    private func showWindow() {
+        let mainWindow = window ?? makeWindow()
+        window = mainWindow
+        if mainWindow.isMiniaturized { mainWindow.deminiaturize(nil) }
+        NSApplication.shared.activate()
+        mainWindow.makeKeyAndOrderFront(nil)
+        monitor.refreshSystemStatus()
+    }
+
+    private func makeWindow() -> NSWindow {
+        let window = BezelWindow(contentRect: CGRect(x: 0, y: 0, width: 1_035, height: 680),
+                                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                                 backing: .buffered, defer: false)
+        window.title = "LookUp Bezels"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
+        window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        window.contentMinSize = NSSize(width: 900, height: 590)
+        window.backgroundColor = .windowBackgroundColor
+        window.contentView = NSHostingView(rootView: BezelDashboard(monitor: monitor, selection: selection))
+        window.center()
+        window.setFrameAutosaveName("LookUpBezelsMainWindow")
+        return window
+    }
+}
+
+private final class BezelWindow: NSWindow {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if modifiers == .command, event.charactersIgnoringModifiers == "w" {
+            performClose(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
