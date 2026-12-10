@@ -68,7 +68,7 @@ struct WatchState: Codable, Sendable {
             return
         }
 
-        let previousByID = Dictionary(uniqueKeysWithValues: products.map { ($0.id, $0) })
+        let previousByID = Dictionary(products.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let currentIDs = Set(observed.map(\.id))
         var matched: Set<String> = []
         var next: [BezelProduct] = []
@@ -81,15 +81,17 @@ struct WatchState: Codable, Sendable {
 
             if let prior {
                 matched.insert(prior.id)
-                let oldAssets = Dictionary(uniqueKeysWithValues: prior.assets.map { ($0.url, $0) })
-                let hasUpdate = product.assets.contains { asset in
-                    guard let oldAsset = oldAssets[asset.url] else { return true }
-                    guard let revision = asset.revision, let previous = oldAsset.revision else { return false }
-                    return revision.differs(from: previous)
-                }
+                let oldAssets = Dictionary(prior.assets.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+                var hasUpdate = product.urls != prior.urls
                 for index in product.assets.indices {
-                    let oldRevision = oldAssets[product.assets[index].url]?.revision
-                    product.assets[index].revision = product.assets[index].revision?.fillingMissingFields(from: oldRevision) ?? oldRevision
+                    let asset = product.assets[index]
+                    guard let previous = oldAssets[asset.url]?.revision else { continue }
+                    if let current = asset.revision, current.differs(from: previous) {
+                        // After a confirmed change, missing validators belong to the previous file.
+                        hasUpdate = true
+                    } else {
+                        product.assets[index].revision = asset.revision?.fillingMissingFields(from: previous) ?? previous
+                    }
                 }
 
                 if hasUpdate {
@@ -127,7 +129,8 @@ struct WatchState: Codable, Sendable {
     }
 
     mutating func finish(_ job: DownloadJob, receipt: DownloadReceipt, at date: Date) {
-        jobs.removeAll { $0.id == job.id }
+        guard let index = jobs.firstIndex(where: { $0.id == job.id }) else { return }
+        jobs.remove(at: index)
         recordEvent(BezelEvent(id: job.id, kind: job.kind, productName: job.product.name, date: date, download: receipt))
     }
 

@@ -161,6 +161,7 @@ enum CatalogParser {
         guard sections.count == 1, let section = sections.first else { throw BezelError.invalidCatalog }
         let cards = nodes(".//*[contains(concat(' ', normalize-space(@class), ' '), ' grid-item ')]", under: section)
         var products: [BezelProduct] = []
+        var indexByID: [String: Int] = [:]
 
         for card in cards {
             let links = nodes(".//a", under: card)
@@ -171,7 +172,7 @@ enum CatalogParser {
             var assets: [BezelAsset] = []
             for link in links {
                 let href = string("string(@href)", under: link)
-                let label = string("string(.)", under: link).lowercased()
+                let label = string("concat(string(.), ' ', @aria-label, ' ', @title)", under: link).lowercased()
                 let url = AppleBezels.downloadURL(href)
                 guard label.contains("photoshop") || label.contains("psd") || url?.pathExtension.lowercased() == "psd" else { continue }
                 guard !name.isEmpty, let url else { throw BezelError.invalidCatalog }
@@ -180,10 +181,11 @@ enum CatalogParser {
 
             guard !assets.isEmpty else { continue }
             let product = BezelProduct(name: name, assets: assets)
-            if let index = products.firstIndex(where: { $0.id == product.id }) {
+            if let index = indexByID[product.id] {
                 let existing = products[index].urls
                 products[index].assets.append(contentsOf: assets.filter { !existing.contains($0.url) })
             } else {
+                indexByID[product.id] = products.count
                 products.append(product)
             }
         }
@@ -204,8 +206,7 @@ private final class AppleRedirects: NSObject, URLSessionTaskDelegate {
 struct AppleClient: Sendable {
     private let session: URLSession
 
-    init() {
-        let configuration = URLSessionConfiguration.ephemeral
+    init(configuration: URLSessionConfiguration = .ephemeral) {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 25
         configuration.timeoutIntervalForResource = 1_200
@@ -244,7 +245,9 @@ struct AppleClient: Sendable {
     }
 
     func download(_ asset: BezelAsset) async throws -> URL {
-        guard AppleBezels.isAppleHTTPS(asset.url) else { throw BezelError.unexpectedDownload }
+        guard AppleBezels.isAppleHTTPS(asset.url), AppleBezels.formats.contains(asset.url.pathExtension.lowercased()) else {
+            throw BezelError.unexpectedDownload
+        }
         var request = URLRequest(url: asset.url)
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let (localFile, response) = try await session.download(for: request)
@@ -272,7 +275,9 @@ struct AppleClient: Sendable {
         guard let http = response as? HTTPURLResponse, let url = http.url, AppleBezels.isAppleHTTPS(url) else {
             throw BezelError.unexpectedDownload
         }
-        guard (200..<300).contains(http.statusCode) else { throw BezelError.http(http.statusCode) }
+        // Catalog scans and downloads request complete representations. A partial
+        // page can still parse successfully and incorrectly mark products as removed.
+        guard http.statusCode == 200 else { throw BezelError.http(http.statusCode) }
         return http
     }
 }

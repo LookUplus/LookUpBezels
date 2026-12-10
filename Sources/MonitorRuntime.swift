@@ -37,9 +37,12 @@ final class MonitorRuntime {
     private(set) var loginStatus: SMAppService.Status = .notRegistered
     private(set) var notificationPermission: NotificationPermission = .notAsked
 
-    let location = DownloadLocation.standard
-    @ObservationIgnored private let store = StateStore.standard
-    @ObservationIgnored private let apple = AppleClient()
+    let location: DownloadLocation
+    @ObservationIgnored private let store: StateStore
+    @ObservationIgnored private let apple: AppleClient
+    @ObservationIgnored private let pendingImages: PendingImageCache
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var requestedProducts: Set<String> = []
     @ObservationIgnored private let login = SMAppService.loginItem(identifier: "com.lookuplus.bezels.login")
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
@@ -47,8 +50,14 @@ final class MonitorRuntime {
     @ObservationIgnored private var sendingNotifications = false
     @ObservationIgnored private var notifiedLicenses: Set<String>
 
-    init() {
-        let defaults = UserDefaults.standard
+    init(store: StateStore = .standard, location: DownloadLocation = .standard,
+         apple: AppleClient = AppleClient(), defaults: UserDefaults = .standard,
+         pendingImages: PendingImageCache = .standard) {
+        self.store = store
+        self.location = location
+        self.apple = apple
+        self.defaults = defaults
+        self.pendingImages = pendingImages
         automatic = defaults.object(forKey: "automaticChecks") as? Bool ?? true
         interval = CheckInterval(rawValue: defaults.integer(forKey: "intervalHours")) ?? .sixHours
         approvedLicenses = Set(defaults.stringArray(forKey: "approvedAppleLicenses") ?? [])
@@ -58,6 +67,7 @@ final class MonitorRuntime {
     var isWorking: Bool { operation != nil }
     var problem: String? { storageProblem ?? catalogProblem }
     var scheduledCheck: Date? { automatic ? nextCatalogCheck : nil }
+    var canRetryDownloads: Bool { !isWorking && !runnableJobs.isEmpty }
     var needsLicenseReview: Bool { state.jobs.contains { needsReview($0) } }
 
     var loginLabel: String {
@@ -69,6 +79,8 @@ final class MonitorRuntime {
     }
 
     func start() {
+        guard wakeObserver == nil else { return }
+        Task.detached(priority: .background) { [pendingImages] in pendingImages.prune() }
         loadIfNeeded()
         nextCatalogCheck = nextDateFromCatalog()
         refreshSystemStatus()
@@ -82,20 +94,20 @@ final class MonitorRuntime {
 
     func setAutomatic(_ enabled: Bool) {
         automatic = enabled
-        UserDefaults.standard.set(enabled, forKey: "automaticChecks")
+        defaults.set(enabled, forKey: "automaticChecks")
         armTimer()
     }
 
     func setInterval(_ value: CheckInterval) {
         interval = value
-        UserDefaults.standard.set(value.rawValue, forKey: "intervalHours")
+        defaults.set(value.rawValue, forKey: "intervalHours")
         nextCatalogCheck = nextDateFromCatalog()
         armTimer()
     }
 
-    func checkNow() { begin(checkCatalog: true, forceDownloads: true) }
+    func checkNow() { begin(checkCatalog: true, downloads: .due) }
 
-    func retryDownloads() { begin(checkCatalog: false, forceDownloads: true) }
+    func retryDownloads() { begin(checkCatalog: false, downloads: .all) }
 
     func needsReview(_ job: DownloadJob) -> Bool {
         job.license.map { !approvedLicenses.contains($0.id) } ?? false
@@ -104,18 +116,23 @@ final class MonitorRuntime {
     func approveLicense(_ license: AppleLicense) {
         guard state.jobs.contains(where: { $0.license?.id == license.id }) else { return }
         approvedLicenses.insert(license.id)
-        UserDefaults.standard.set(approvedLicenses.sorted(), forKey: "approvedAppleLicenses")
-        retryDownloads()
+        defaults.set(approvedLicenses.sorted(), forKey: "approvedAppleLicenses")
+        requestDownloads(for: state.jobs.filter { $0.license?.id == license.id }.map { $0.product.id })
     }
 
     func download(_ product: BezelProduct) {
-        guard !isWorking, loadIfNeeded(), !state.suspectedRemovals.contains(product.id) else { return }
+        guard loadIfNeeded(), !state.suspectedRemovals.contains(product.id) else { return }
         var next = state
         next.enqueue(product, kind: .manual, at: .now)
         do {
             try commit(next)
-            begin(checkCatalog: false, forceDownloads: true)
+            requestDownloads(for: [product.id])
         } catch { storageProblem = error.localizedDescription }
+    }
+
+    private func requestDownloads(for products: [String]) {
+        requestedProducts.formUnion(products)
+        if !isWorking { begin(checkCatalog: false, downloads: .requested) }
     }
 
     func setLogin(_ enabled: Bool) {
@@ -192,7 +209,7 @@ final class MonitorRuntime {
         let now = Date.now
         let shouldReadCatalog = now >= nextCatalogCheck
         if shouldReadCatalog || runnableJobs.contains(where: { ($0.retryAt ?? .distantPast) <= now }) {
-            begin(checkCatalog: shouldReadCatalog, forceDownloads: false)
+            begin(checkCatalog: shouldReadCatalog, downloads: .automatic)
         } else {
             armTimer()
         }
@@ -238,7 +255,9 @@ final class MonitorRuntime {
         storageProblem = nil
     }
 
-    private func begin(checkCatalog: Bool, forceDownloads: Bool) {
+    private enum Downloads { case automatic, due, all, requested }
+
+    private func begin(checkCatalog: Bool, downloads: Downloads) {
         guard !isWorking else { return }
         guard loadIfNeeded() else {
             nextCatalogCheck = Date.now.addingTimeInterval(600)
@@ -255,41 +274,56 @@ final class MonitorRuntime {
             if checkCatalog { await updateCatalog() }
             await sendChangeNotifications()
 
-            let installer = PSDInstaller(apple: apple, location: location)
-            let jobs = runnableJobs.filter { forceDownloads || ($0.retryAt ?? .distantPast) <= .now }
-            for job in jobs {
-                guard automatic || forceDownloads else { break }
-                operation = "正在下载 \(job.product.name)"
-                do {
-                    let receipt = try await installer.install(job, approvedLicenses: approvedLicenses)
-                    var next = state
-                    next.finish(job, receipt: receipt, at: .now)
-                    try commit(next)
-                    await sendChangeNotifications()
-                } catch BezelError.licenseRequired(let license) {
-                    var next = state
-                    guard let index = next.jobs.firstIndex(where: { $0.id == job.id }) else { continue }
-                    next.jobs[index].license = license
-                    next.jobs[index].problem = nil
-                    next.jobs[index].retryAt = nil
-                    do {
-                        try commit(next)
-                        await sendChangeNotifications()
-                    } catch {
-                        storageProblem = error.localizedDescription
-                        state.jobs[index] = next.jobs[index]
-                    }
-                } catch {
-                    var next = state
-                    guard let index = next.jobs.firstIndex(where: { $0.id == job.id }) else { continue }
-                    next.jobs[index].retry(after: error, at: .now)
-                    do { try commit(next) }
-                    catch {
-                        storageProblem = error.localizedDescription
-                        // Back off even while the state file cannot be saved. The disk queue remains recoverable.
-                        state.jobs[index] = next.jobs[index]
-                    }
+            let installer = PSDInstaller(apple: apple, location: location, pendingImages: pendingImages)
+            if downloads != .requested {
+                let jobs = runnableJobs.filter { downloads == .all || ($0.retryAt ?? .distantPast) <= .now }
+                for job in jobs {
+                    let requested = requestedProducts.remove(job.product.id) != nil
+                    guard requested || downloads != .automatic || automatic else { continue }
+                    await install(job, using: installer)
                 }
+            }
+            // A click during a catalog request or another download joins the same serial worker.
+            while !requestedProducts.isEmpty {
+                let requested = requestedProducts
+                requestedProducts.removeAll()
+                for job in runnableJobs where requested.contains(job.product.id) {
+                    await install(job, using: installer)
+                }
+            }
+        }
+    }
+
+    private func install(_ job: DownloadJob, using installer: PSDInstaller) async {
+        operation = "正在下载 \(job.product.name)"
+        do {
+            let receipt = try await installer.install(job, approvedLicenses: approvedLicenses)
+            var next = state
+            next.finish(job, receipt: receipt, at: .now)
+            try commit(next)
+            await sendChangeNotifications()
+        } catch BezelError.licenseRequired(let license) {
+            var next = state
+            guard let index = next.jobs.firstIndex(where: { $0.id == job.id }) else { return }
+            next.jobs[index].license = license
+            next.jobs[index].problem = nil
+            next.jobs[index].retryAt = nil
+            do {
+                try commit(next)
+                await sendChangeNotifications()
+            } catch {
+                storageProblem = error.localizedDescription
+                state.jobs[index] = next.jobs[index]
+            }
+        } catch {
+            var next = state
+            guard let index = next.jobs.firstIndex(where: { $0.id == job.id }) else { return }
+            next.jobs[index].retry(after: error, at: .now)
+            do { try commit(next) }
+            catch {
+                storageProblem = error.localizedDescription
+                // Back off even while the state file cannot be saved. The disk queue remains recoverable.
+                state.jobs[index] = next.jobs[index]
             }
         }
     }
@@ -356,7 +390,7 @@ final class MonitorRuntime {
                 try await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "terms-\(license.id)",
                                                                                        content: content, trigger: nil))
                 notifiedLicenses.insert(license.id)
-                UserDefaults.standard.set(notifiedLicenses.sorted(), forKey: "notifiedAppleLicenses")
+                defaults.set(notifiedLicenses.sorted(), forKey: "notifiedAppleLicenses")
             } catch {
                 actionProblem = "提醒暂时无法发送。\(error.localizedDescription)"
                 break

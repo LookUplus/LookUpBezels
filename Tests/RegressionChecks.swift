@@ -2,7 +2,8 @@ import Foundation
 
 @main
 struct RegressionChecks {
-    static func main() throws {
+    static func main() async throws {
+        try checkCatalogReconciliation()
         let baseline = try CatalogParser.parse(Data(catalog.utf8))
         try require(baseline.map(\.name) == ["iPhone Example", "Apple Watch Series 11"], "Read only Photoshop cards in the bezel section")
         try require(baseline[0].assets.count == 2, "Keep multiple Photoshop packages in a single product")
@@ -90,6 +91,8 @@ struct RegressionChecks {
             try require(pending == license, "Queue the terms shown by that specific resource package")
         }
 
+        try await checkPendingImages(in: scratch)
+
         if CommandLine.arguments.count > 1 {
             let sample = URL(fileURLWithPath: CommandLine.arguments[1])
             let real = try AppleLicense.read(from: sample)
@@ -98,6 +101,39 @@ struct RegressionChecks {
             print("Recognized Apple’s terms in the official disk image.")
         }
         print("Passed catalog parsing, version updates, removal confirmation, restart persistence, PSD extraction and consent gating.")
+    }
+
+    private static func checkCatalogReconciliation() throws {
+        let iconLink = catalog.replacingOccurrences(of: ".dmg\"><b>Photoshop, PNG</b>", with: ".dmg\" aria-label=\"Photoshop\"><span></span>")
+        let baseline = try CatalogParser.parse(Data(iconLink.utf8))
+        try require(baseline[0].assets.count == 2, "Recognize Photoshop links described only by their accessibility label")
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        var product = baseline[0]
+        product.assets[0].revision = AssetRevision(tag: "v1", modified: nil, bytes: 100)
+        var state = WatchState()
+        state.recordCatalog([product], at: date)
+        product.assets[0].revision = AssetRevision(tag: nil, modified: nil, bytes: 200)
+        state.recordCatalog([product], at: date)
+        try require(state.jobs.count == 1, "A size change is enough to detect a replacement")
+        let job = state.jobs[0]
+        let receipt = DownloadReceipt(directoryName: "example", fileCount: 2)
+        state.finish(job, receipt: receipt, at: date)
+        state.finish(job, receipt: receipt, at: date)
+        try require(state.events.count == 1, "Repeated completion does not duplicate history")
+        product.assets[0].revision = AssetRevision(tag: "v2", modified: nil, bytes: 200)
+        product.assets.reverse()
+        state.recordCatalog([product], at: date)
+        try require(state.jobs.isEmpty, "Restored ETag and reordered links do not repeat the update")
+        product.assets.removeLast()
+        state.recordCatalog([product], at: date)
+        try require(state.jobs.map(\.kind) == [.updated], "Removing one package updates the surviving product")
+
+        var legacy = WatchState()
+        var duplicated = product
+        duplicated.assets.append(product.assets[0])
+        legacy.recordCatalog([duplicated, duplicated], at: date)
+        legacy.recordCatalog([product], at: date)
+        try require(legacy.products == [product] && legacy.jobs.isEmpty, "Repeated keys in previous state reconcile safely")
     }
 
     private static func fixtureImage(in scratch: URL, file: String, text: String?) throws -> URL {
@@ -126,6 +162,57 @@ struct RegressionChecks {
 
     private static func require(_ result: Bool, _ message: String) throws {
         if !result { throw NSError(domain: "RegressionChecks", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
+    }
+
+    private static func checkPendingImages(in scratch: URL) async throws {
+        let files = FileManager.default
+        let directory = scratch.appendingPathComponent("pending", isDirectory: true)
+        let cache = PendingImageCache(directory: directory)
+        let source = URL(string: "https://developer.apple.com/fixtures/sample.dmg")!
+        let asset = BezelAsset(url: source, revision: AssetRevision(tag: "v1", modified: nil, bytes: nil))
+        let product = BezelProduct(name: "Example", assets: [asset])
+        let job = DownloadJob(product: product, kind: .manual, detectedAt: Date.now)
+        let location = DownloadLocation(root: scratch.appendingPathComponent("published"))
+        let restored = scratch.appendingPathComponent("restored.dmg")
+        let old = try fixtureImage(in: scratch, file: "old.dmg", text: "Prior terms")
+        let current = try fixtureImage(in: scratch, file: "new.dmg", text: "New terms")
+        let oldLicense = try AppleLicense.read(from: old)!
+        let newLicense = try AppleLicense.read(from: current)!
+        cache.save(old, jobID: job.id, asset: asset)
+        cache.save(current, jobID: job.id, asset: asset)
+        var updated = asset
+        updated.revision = AssetRevision(tag: "v2", modified: nil, bytes: nil)
+        try require(!cache.restore(jobID: job.id, asset: updated, to: restored)
+                    && !cache.restore(jobID: UUID(), asset: asset, to: restored), "Isolate cached downloads by job and revision")
+
+        let installer = PSDInstaller(apple: AppleClient(), location: location, pendingImages: cache)
+        do {
+            _ = try await installer.install(job, approvedLicenses: [oldLicense.id])
+            try require(false, "Recheck the terms in a cached image before mounting")
+        } catch BezelError.licenseRequired(let pending) {
+            try require(pending == newLicense, "Present the current terms and reuse the pending image without another download")
+        }
+        try require(!files.fileExists(atPath: location.folder(for: job).path), "Never publish a partially approved download")
+        let saved = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        try require(saved.count == 1, "A cache collision retains only the current package")
+        try files.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: saved[0].path)
+        try require(!cache.restore(jobID: job.id, asset: asset, to: restored), "Expired packages trigger a fresh download")
+        cache.prune()
+        try require(!files.fileExists(atPath: saved[0].path), "Release space occupied by expired packages")
+
+        let destination = location.folder(for: job)
+        try files.createSymbolicLink(at: destination, withDestinationURL: scratch.appendingPathComponent("source"))
+        do {
+            _ = try await installer.install(job, approvedLicenses: [])
+            try require(false, "Never follow an unrelated folder in place of the download")
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            let original = try destination.resourceValues(forKeys: [.isSymbolicLinkKey])
+            try require(original.isSymbolicLink == true, "Preserve the conflicting item so the user can move it")
+        }
+
+        var longJob = job
+        longJob.product.name = String(repeating: "🖥️", count: 120)
+        try require(location.folder(for: longJob).lastPathComponent.utf8.count <= 255, "Keep Unicode download names within filesystem limits")
     }
 
     private static let catalog = """

@@ -5,26 +5,33 @@ import SwiftUI
 struct ProductCatalogView: View {
     let monitor: MonitorRuntime
     @Bindable var selection: DashboardSelection
-
-    private var families: [ProductFamily] {
-        ProductFamily.allCases.filter { category in monitor.state.products.contains { $0.family == category } }
-    }
-
-    private var visibleProducts: [BezelProduct] {
-        let query = selection.search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return monitor.state.products.filter { product in
-            (selection.family == nil || product.family == selection.family) && (query.isEmpty || product.name.localizedStandardContains(query))
-        }
-    }
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
+        let products = monitor.state.products
+        let availableFamilies = Set(products.map(\.family))
+        let suspected = monitor.state.suspectedRemovals
+        let queued = Set(monitor.state.jobs.map(\.product.id))
+        let matches = selection.filteredProducts(in: monitor.state)
+        let groups = Dictionary(grouping: matches, by: \.family)
+
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(BezelTheme.muted).accessibilityHidden(true)
-                TextField("搜索产品名称", text: $selection.search).textFieldStyle(.plain)
+                TextField("搜索产品名称", text: $selection.search)
+                    .textFieldStyle(.plain)
+                    .focused($searchFocused)
+                    .help("搜索产品名称（⌘F）")
+                    .onExitCommand {
+                        if selection.search.isEmpty { searchFocused = false }
+                        else { selection.search = "" }
+                    }
                 if !selection.search.isEmpty {
-                    Button { selection.search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(BezelTheme.muted).accessibilityLabel("清除搜索")
+                    Button {
+                        selection.search = ""
+                        searchFocused = true
+                    } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(BezelTheme.muted).accessibilityLabel("清除搜索")
                 }
             }
             .font(.system(size: 13))
@@ -33,57 +40,84 @@ struct ProductCatalogView: View {
 
             ScrollView(.horizontal) {
                 HStack(spacing: 7) {
-                    FilterChoice(label: "全部", selected: selection.family == nil) { selection.family = nil }
-                    ForEach(families) { category in
-                        FilterChoice(label: category.rawValue, selected: selection.family == category) { selection.family = category }
+                    FilterChoice(label: "全部", selected: selection.catalogFilter == .all) { selection.catalogFilter = .all }
+                    if !suspected.isEmpty || selection.catalogFilter == .suspectedRemovals {
+                        FilterChoice(label: "待确认下架", selected: selection.catalogFilter == .suspectedRemovals) {
+                            selection.catalogFilter = .suspectedRemovals
+                        }
+                    }
+                    ForEach(ProductFamily.allCases) { family in
+                        if availableFamilies.contains(family) || selection.catalogFilter == .family(family) {
+                            FilterChoice(label: family.rawValue, selected: selection.catalogFilter == .family(family)) {
+                                selection.catalogFilter = .family(family)
+                            }
+                        }
                     }
                 }
             }
-            .scrollIndicators(.hidden)
 
-            if visibleProducts.isEmpty {
-                EmptyPanel(symbol: "square.stack", title: monitor.state.products.isEmpty ? "等待 Apple 目录同步" : "没有匹配的产品",
-                           detail: monitor.state.products.isEmpty ? "你可以用「立即检查」获取官方目录。" : "试试其他关键词或产品分类。")
-                    .frame(minHeight: 170)
-                    .bezelPanel()
+            if matches.isEmpty {
+                VStack(spacing: 0) {
+                    if selection.catalogFilter == .suspectedRemovals && suspected.isEmpty {
+                        EmptyPanel(symbol: "checkmark.circle", title: "暂无待确认下架的产品",
+                                   detail: "产品首次从 Apple 目录消失时会显示在这里。")
+                    } else if monitor.state.lastCatalogCheck == nil {
+                        EmptyPanel(symbol: "square.stack", title: "等待 Apple 目录同步", detail: "你可以用「立即检查」获取官方目录。")
+                    } else {
+                        EmptyPanel(symbol: "magnifyingglass", title: "没有匹配的产品", detail: "试试其他关键词或产品分类。")
+                    }
+                    if !selection.search.isEmpty || selection.catalogFilter != .all {
+                        Button("显示全部产品") { selection.openCatalog(.all) }.buttonStyle(BezelButton(small: true))
+                    }
+                }
+                .frame(minHeight: 170)
+                .bezelPanel()
             } else {
-                let products = visibleProducts
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    ForEach(families) { category in
-                        let group = products.filter { $0.family == category }
-                        if !group.isEmpty { productGroup(group, name: category.rawValue) }
+                    ForEach(ProductFamily.allCases) { family in
+                        if let group = groups[family] {
+                            productGroup(group, name: family.rawValue, suspected: suspected, queued: queued)
+                        }
                     }
                 }
             }
         }
+        .onChange(of: selection.requestsSearchFocus, initial: true) { _, requested in
+            if requested {
+                searchFocused = true
+                selection.requestsSearchFocus = false
+            }
+        }
     }
 
-    private func productGroup(_ products: [BezelProduct], name: String) -> some View {
+    private func productGroup(_ products: [BezelProduct], name: String, suspected: Set<String>, queued: Set<String>) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(name).font(.system(size: 13, weight: .semibold)).foregroundStyle(BezelTheme.muted)
                 .padding(.top, 14).padding(.bottom, 5).padding(.horizontal, 15)
             ForEach(products) { product in
                 if product.id != products.first?.id { Divider().padding(.horizontal, 15) }
-                productRow(product)
+                productRow(product, missing: suspected.contains(product.id), queued: queued.contains(product.id))
             }
         }
         .padding(.bottom, 3)
         .bezelPanel()
     }
 
-    private func productRow(_ product: BezelProduct) -> some View {
-        let missing = monitor.state.suspectedRemovals.contains(product.id)
-        let queued = monitor.state.jobs.contains { $0.product.id == product.id }
-        return HStack(spacing: 11) {
+    private func productRow(_ product: BezelProduct, missing: Bool, queued: Bool) -> some View {
+        HStack(spacing: 11) {
             BezelGlyph(symbol: product.family.icon, tint: BezelTheme.lavender, fill: BezelTheme.neutralWash)
             Text(product.name).font(.system(size: 13, weight: .semibold)).lineLimit(2)
             Spacer(minLength: 6)
-            if missing || queued {
-                Text(missing ? "待确认下架" : "已排队").font(.system(size: 11.5)).foregroundStyle(BezelTheme.warning)
+            if missing {
+                Text("待确认下架").font(.system(size: 11.5)).foregroundStyle(BezelTheme.warning)
+            } else if queued {
+                Button("查看队列") { selection.page = .activity }
+                    .buttonStyle(BezelButton(small: true))
+                    .accessibilityLabel("查看 \(product.name) 的下载队列")
             } else {
                 Button { monitor.download(product) } label: { Label("获取 PSD", systemImage: "arrow.down") }
-                    .buttonStyle(BezelButton(small: true)).disabled(monitor.isWorking)
-                    .accessibilityHint("下载 \(product.name) 的官方 Photoshop 文件")
+                    .buttonStyle(BezelButton(small: true))
+                    .accessibilityLabel("获取 \(product.name) 的 PSD")
             }
         }
         .padding(.horizontal, 15).padding(.vertical, 10)
@@ -144,14 +178,15 @@ struct ActivityList: View {
                 Text("下载队列").font(.system(size: 15, weight: .semibold))
                 Spacer()
                 Button("立即重试", action: monitor.retryDownloads)
-                    .buttonStyle(BezelButton(small: true)).disabled(monitor.isWorking)
+                    .buttonStyle(BezelButton(small: true)).disabled(!monitor.canRetryDownloads)
             }
             ForEach(monitor.state.jobs) { job in
+                let suspected = monitor.state.suspectedRemovals.contains(job.product.id)
                 HStack(alignment: .top, spacing: 9) {
                     BezelGlyph(symbol: job.kind.icon, size: 30)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(job.product.name).font(.system(size: 13, weight: .semibold))
-                        if monitor.state.suspectedRemovals.contains(job.product.id) {
+                        if suspected {
                             Text("等待确认该产品是否下架").font(.system(size: 11.5)).foregroundStyle(BezelTheme.muted)
                         } else if monitor.needsReview(job) {
                             Text("等待确认 Apple 素材许可").font(.system(size: 11.5)).foregroundStyle(BezelTheme.warning)
@@ -162,9 +197,9 @@ struct ActivityList: View {
                         }
                     }
                     Spacer()
-                    if let license = job.license, monitor.needsReview(job) {
+                    if let license = job.license, !suspected, monitor.needsReview(job) {
                         Button("查看条款") { selection.license = license }.buttonStyle(BezelButton(small: true))
-                    } else if let date = job.retryAt, monitor.automatic {
+                    } else if let date = job.retryAt, monitor.automatic, !suspected {
                         Text("重试 \(monitorDate(date))").font(.system(size: 11)).foregroundStyle(BezelTheme.muted)
                     }
                 }
@@ -207,7 +242,7 @@ struct AppleLicenseReview: View {
                     monitor.approveLicense(license)
                     dismiss()
                 }
-                .buttonStyle(BezelButton(prominent: true)).disabled(monitor.isWorking)
+                .buttonStyle(BezelButton(prominent: true))
             }
         }
         .foregroundStyle(BezelTheme.ink)
@@ -255,10 +290,6 @@ struct MonitorSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if let problem = monitor.actionProblem {
-                statusMessage(problem, symbol: "exclamationmark.circle", tint: BezelTheme.warning)
-            }
-
             VStack(alignment: .leading, spacing: 0) {
                 setting("自动检查", detail: "在当前 macOS 登录会话内，关闭窗口后仍会运行。", symbol: "clock.arrow.circlepath") {
                     Toggle("自动检查", isOn: Binding(get: { monitor.automatic }, set: monitor.setAutomatic))

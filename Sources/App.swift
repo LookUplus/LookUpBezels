@@ -43,7 +43,15 @@ private final class BezelAppDelegate: NSObject, NSApplicationDelegate, UNUserNot
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        let identifier = response.notification.request.identifier
         await MainActor.run {
+            if let job = monitor.state.jobs.first(where: { job in
+                guard let license = job.license else { return false }
+                return monitor.needsReview(job) && identifier == "terms-\(license.id)"
+            }) {
+                selection.license = job.license
+            }
             selection.activityFilter = nil
             selection.page = .activity
             showWindow()
@@ -63,6 +71,7 @@ private final class BezelAppDelegate: NSObject, NSApplicationDelegate, UNUserNot
         let window = BezelWindow(contentRect: CGRect(x: 0, y: 0, width: 1_035, height: 680),
                                  styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                  backing: .buffered, defer: false)
+        window.findInCatalog = { [weak self] in self?.selection.findInCatalog() }
         window.title = "LookUp Bezels"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -79,8 +88,14 @@ private final class BezelAppDelegate: NSObject, NSApplicationDelegate, UNUserNot
 }
 
 private final class BezelWindow: NSWindow {
+    var findInCatalog: (() -> Void)?
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if modifiers == .command, event.charactersIgnoringModifiers == "f", attachedSheet == nil {
+            findInCatalog?()
+            return true
+        }
         if modifiers == .command, event.charactersIgnoringModifiers == "w" {
             performClose(nil)
             return true

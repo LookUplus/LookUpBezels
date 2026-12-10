@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct DownloadLocation: Sendable {
@@ -15,24 +16,105 @@ struct DownloadLocation: Sendable {
         formatter.dateFormat = "yyyy-MM-dd"
         let safeName = job.product.name.components(separatedBy: CharacterSet(charactersIn: "/:").union(.controlCharacters))
             .filter { !$0.isEmpty }.joined(separator: "-")
-        let title = String(safeName.prefix(85)).trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        var title = ""
+        for character in safeName.prefix(85) {
+            guard title.utf8.count + String(character).utf8.count <= 220 else { break }
+            title.append(character)
+        }
+        title = title.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
         let date = formatter.string(from: job.detectedAt)
         let suffix = job.id.uuidString.prefix(8).lowercased()
         return root.appendingPathComponent("\(title) - \(date) - \(suffix)", isDirectory: true)
     }
 }
 
+// Keep only images waiting for consent. The normal download path also works if the cache is purged.
+struct PendingImageCache: Sendable {
+    let directory: URL
+    private let lifetime: TimeInterval = 48 * 3_600
+    private let byteLimit = 2 * 1_024 * 1_024 * 1_024
+
+    static var standard: Self {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        return Self(directory: caches.appendingPathComponent("com.lookuplus.bezels/PendingImages", isDirectory: true))
+    }
+
+    private func imageURL(jobID: UUID, asset: BezelAsset) -> URL {
+        let identity = [asset.url.absoluteString, asset.revision?.tag ?? "", asset.revision?.modified ?? "",
+                        asset.revision?.bytes.map(String.init) ?? ""].joined(separator: "\u{0}")
+        let digest = SHA256.hash(data: Data(identity.utf8))
+        let key = digest.map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent("\(jobID.uuidString)-\(key).dmg")
+    }
+
+    func restore(jobID: UUID, asset: BezelAsset, to target: URL) -> Bool {
+        let image = imageURL(jobID: jobID, asset: asset)
+        guard let info = try? image.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]),
+              info.isRegularFile == true, info.isSymbolicLink == false,
+              let date = info.contentModificationDate, date >= Date.now.addingTimeInterval(-lifetime) else { return false }
+        do {
+            try FileManager.default.moveItem(at: image, to: target)
+            return true
+        } catch { return false }
+    }
+
+    func save(_ archive: URL, jobID: UUID, asset: BezelAsset) {
+        let files = FileManager.default
+        do {
+            let size = try archive.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size > 0, size <= byteLimit else { return }
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            prune(reserving: size)
+            try files.setAttributes([.modificationDate: Date.now], ofItemAtPath: archive.path)
+            let target = imageURL(jobID: jobID, asset: asset)
+            if files.fileExists(atPath: target.path) {
+                _ = try files.replaceItemAt(target, withItemAt: archive, options: .usingNewMetadataOnly)
+            } else {
+                try files.moveItem(at: archive, to: target)
+            }
+        } catch {
+            // A full or unwritable cache must never prevent the license prompt.
+        }
+    }
+
+    func prune(reserving bytes: Int = 0) {
+        let files = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        guard let contents = try? files.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys)) else { return }
+        let oldest = Date.now.addingTimeInterval(-lifetime)
+        let images = contents.compactMap { url -> (url: URL, size: Int, date: Date)? in
+            guard url.pathExtension == "dmg", let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true,
+                  let size = values.fileSize, let date = values.contentModificationDate else { return nil }
+            return (url, size, date)
+        }.sorted { $0.date > $1.date }
+        var remaining = byteLimit - bytes
+        for image in images {
+            if image.date < oldest || image.size > remaining {
+                try? files.removeItem(at: image.url)
+            } else {
+                remaining -= image.size
+            }
+        }
+    }
+}
+
 struct PSDInstaller: Sendable {
     let apple: AppleClient
     let location: DownloadLocation
+    var pendingImages = PendingImageCache.standard
 
     func install(_ job: DownloadJob, approvedLicenses: Set<String>) async throws -> DownloadReceipt {
         let files = FileManager.default
         let destination = location.folder(for: job)
         if files.fileExists(atPath: destination.path) {
-            let count = try PSDArchive.files(in: destination).count
-            guard count > 0 else { throw BezelError.noPhotoshopFiles }
-            return DownloadReceipt(directoryName: destination.lastPathComponent, fileCount: count)
+            let info = try destination.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if info.isDirectory == true, info.isSymbolicLink != true {
+                let count = try PSDArchive.files(in: destination).count
+                if count > 0 { return DownloadReceipt(directoryName: destination.lastPathComponent, fileCount: count) }
+            }
+            throw CocoaError(.fileWriteFileExists, userInfo: [
+                NSLocalizedDescriptionKey: "下载目录中已有同名项目「\(destination.lastPathComponent)」。请将它移开后重试。"
+            ])
         }
 
         try files.createDirectory(at: location.root, withIntermediateDirectories: true)
@@ -46,16 +128,25 @@ struct PSDInstaller: Sendable {
         defer { try? files.removeItem(at: scratch) }
 
         var count = 0
+        pendingImages.prune()
         for (index, asset) in job.product.assets.enumerated() {
-            let downloaded = try await apple.download(asset)
-            defer { try? files.removeItem(at: downloaded) }
             let archive = scratch.appendingPathComponent("package-\(index)").appendingPathExtension(asset.url.pathExtension)
-            try files.moveItem(at: downloaded, to: archive)
+            defer { try? files.removeItem(at: archive) }
+            if asset.url.pathExtension.lowercased() != "dmg" || !pendingImages.restore(jobID: job.id, asset: asset, to: archive) {
+                let downloaded = try await apple.download(asset)
+                defer { try? files.removeItem(at: downloaded) }
+                try files.moveItem(at: downloaded, to: archive)
+            }
             let output = job.product.assets.count == 1 ? prepared : prepared.appendingPathComponent("资源包 \(index + 1)")
             let name = asset.url.lastPathComponent
-            count += try await Task.detached(priority: .utility) {
-                try PSDArchive.extract(archive, fileName: name, into: output, scratch: scratch, approvedLicenses: approvedLicenses)
-            }.value
+            do {
+                count += try await Task.detached(priority: .utility) {
+                    try PSDArchive.extract(archive, fileName: name, into: output, scratch: scratch, approvedLicenses: approvedLicenses)
+                }.value
+            } catch BezelError.licenseRequired(let license) {
+                pendingImages.save(archive, jobID: job.id, asset: asset)
+                throw BezelError.licenseRequired(license)
+            }
         }
 
         guard count > 0 else { throw BezelError.noPhotoshopFiles }
@@ -81,12 +172,12 @@ enum PSDArchive {
                                                    "--no-same-permissions", "--no-xattrs", "--no-acls",
                                                    "--include", "*.[pP][sS][dD]"])
             guard command.status == 0 else { throw BezelError.zip(command.message) }
-            return try copyPSDs(in: expanded, to: destination)
+            return try collectPSDs(in: expanded, to: destination, move: true)
         case "dmg":
             let license = try AppleLicense.read(from: source)
             if let license, !approvedLicenses.contains(license.id) { throw BezelError.licenseRequired(license) }
             return try withMountedImage(source, in: scratch, consent: license != nil) { mount in
-                try copyPSDs(in: mount, to: destination)
+                try collectPSDs(in: mount, to: destination, move: false)
             }
         default:
             throw BezelError.unexpectedDownload
@@ -124,7 +215,7 @@ enum PSDArchive {
         return header?.count == 26 && header?.prefix(6) == Data([0x38, 0x42, 0x50, 0x53, 0, 1])
     }
 
-    private static func copyPSDs(in root: URL, to destination: URL) throws -> Int {
+    private static func collectPSDs(in root: URL, to destination: URL, move: Bool) throws -> Int {
         let selected = try files(in: root)
         guard !selected.isEmpty else { throw BezelError.noPhotoshopFiles }
         let manager = FileManager.default
@@ -135,7 +226,11 @@ enum PSDArchive {
             let relative = components.dropFirst(base.count)
             let target = relative.reduce(destination) { $0.appendingPathComponent($1) }
             try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try manager.copyItem(at: source, to: target)
+            if move {
+                try manager.moveItem(at: source, to: target)
+            } else {
+                try manager.copyItem(at: source, to: target)
+            }
         }
         return selected.count
     }
@@ -188,9 +283,14 @@ enum PSDArchive {
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
-        let output = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+        var tail = Data()
+        let reader = pipe.fileHandleForReading
+        while let chunk = try reader.read(upToCount: 16_384), !chunk.isEmpty {
+            tail.append(chunk)
+            if tail.count > 1_500 { tail = Data(tail.suffix(1_500)) }
+        }
         process.waitUntilExit()
-        let message = String(decoding: output.suffix(1_500), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = String(decoding: tail, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return CommandResult(status: process.terminationStatus, message: message)
     }
 }

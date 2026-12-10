@@ -36,13 +36,40 @@ enum DashboardPage: String, CaseIterable, Identifiable {
     }
 }
 
+enum CatalogFilter: Equatable {
+    case all, family(ProductFamily), suspectedRemovals
+}
+
 @MainActor @Observable
 final class DashboardSelection {
     var page = DashboardPage.overview
     var search = ""
-    var family: ProductFamily?
+    var catalogFilter = CatalogFilter.all
+    var requestsSearchFocus = false
     var activityFilter: ChangeKind?
     var license: AppleLicense?
+
+    func openCatalog(_ filter: CatalogFilter) {
+        search = ""
+        catalogFilter = filter
+        page = .catalog
+    }
+
+    func findInCatalog() {
+        if page != .catalog { openCatalog(.all) }
+        requestsSearchFocus = true
+    }
+
+    func filteredProducts(in state: WatchState) -> [BezelProduct] {
+        let words = search.split(whereSeparator: \.isWhitespace).map(String.init)
+        return state.products.filter { product in
+            switch catalogFilter {
+            case .family(let family) where family != product.family: return false
+            case .suspectedRemovals where !state.suspectedRemovals.contains(product.id): return false
+            default: return words.allSatisfy { product.name.localizedStandardContains($0) }
+            }
+        }
+    }
 }
 
 struct BezelDashboard: View {
@@ -56,7 +83,13 @@ struct BezelDashboard: View {
             VStack(alignment: .leading, spacing: 0) {
                 header
                 ScrollView {
-                    Group {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let problem = monitor.problem {
+                            statusMessage(problem, symbol: "exclamationmark.circle", tint: BezelTheme.warning)
+                        }
+                        if let problem = monitor.actionProblem, problem != monitor.problem {
+                            statusMessage(problem, symbol: "exclamationmark.circle", tint: BezelTheme.warning)
+                        }
                         switch selection.page {
                         case .overview: overview
                         case .catalog: ProductCatalogView(monitor: monitor, selection: selection)
@@ -154,6 +187,8 @@ struct BezelDashboard: View {
                 }
             }
             .buttonStyle(BezelButton(prominent: true))
+            .accessibilityLabel(monitor.operation ?? "立即检查")
+            .help(monitor.operation ?? "检查 Apple 官方目录是否有变动")
             .disabled(monitor.isWorking)
         }
         .frame(maxWidth: 1_080)
@@ -166,14 +201,15 @@ struct BezelDashboard: View {
     private var overview: some View {
         VStack(alignment: .leading, spacing: 15) {
             hero
-            if let problem = monitor.problem ?? monitor.actionProblem {
-                statusMessage(problem, symbol: "exclamationmark.circle", tint: BezelTheme.warning)
-            }
             HStack(spacing: 14) {
                 metric("目录产品", count: monitor.state.lastCatalogCheck == nil ? "—" : String(monitor.state.products.count),
-                       symbol: "square.stack", target: .catalog)
-                metric("待下载", count: String(monitor.state.jobs.count), symbol: "arrow.down.to.line", target: .activity)
-                metric("下架待确认", count: String(monitor.state.suspectedRemovals.count), symbol: "minus.circle", target: .catalog)
+                       symbol: "square.stack") { selection.openCatalog(.all) }
+                metric("待下载", count: String(monitor.state.jobs.count), symbol: "arrow.down.to.line") {
+                    selection.page = .activity
+                }
+                metric("下架待确认", count: String(monitor.state.suspectedRemovals.count), symbol: "minus.circle") {
+                    selection.openCatalog(.suspectedRemovals)
+                }
             }
 
             HStack(alignment: .top, spacing: 14) {
@@ -230,10 +266,8 @@ struct BezelDashboard: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func metric(_ label: String, count: String, symbol: String, target: DashboardPage) -> some View {
-        Button {
-            selection.page = target
-        } label: {
+    private func metric(_ label: String, count: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             HStack(spacing: 11) {
                 BezelGlyph(symbol: symbol, tint: BezelTheme.lavender, fill: BezelTheme.neutralWash, size: 35)
                 VStack(alignment: .leading, spacing: 3) {
@@ -258,7 +292,10 @@ struct BezelDashboard: View {
             HStack {
                 Text("最近活动").font(.system(size: 15, weight: .semibold))
                 Spacer()
-                Button("查看记录") { selection.page = .activity }
+                Button("查看记录") {
+                    selection.activityFilter = nil
+                    selection.page = .activity
+                }
                     .buttonStyle(.plain).foregroundStyle(BezelTheme.coralInk).font(.system(size: 12, weight: .semibold))
             }
             if monitor.state.events.isEmpty {
