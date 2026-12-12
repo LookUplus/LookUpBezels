@@ -66,7 +66,25 @@ final class MonitorRuntime {
 
     var isWorking: Bool { operation != nil }
     var problem: String? { storageProblem ?? catalogProblem }
-    var scheduledCheck: Date? { automatic ? nextCatalogCheck : nil }
+    private var nextCheck: Date {
+        guard problem == nil, let retry = state.revisionGaps?.retryAt else { return nextCatalogCheck }
+        return min(nextCatalogCheck, retry)
+    }
+
+    var scheduledCheck: Date? { automatic ? nextCheck : nil }
+    var revisionNotice: String? {
+        guard let gaps = state.revisionGaps else { return nil }
+        var messages: [String] = []
+        if !gaps.failedURLs.isEmpty {
+            let retry = automatic ? "将在下次检查时重试。" : "可点「立即检查」重试。"
+            messages.append("\(gaps.failedURLs.count) 个资源的版本查询失败，\(retry)")
+        }
+        if !gaps.unversionedURLs.isEmpty {
+            messages.append("Apple 未提供 \(gaps.unversionedURLs.count) 个资源的版本信息，只能跟踪它们的链接变动。")
+        }
+        return messages.joined(separator: " ")
+    }
+
     var canRetryDownloads: Bool { !isWorking && !runnableJobs.isEmpty }
     var needsLicenseReview: Bool { state.jobs.contains { needsReview($0) } }
 
@@ -185,6 +203,10 @@ final class MonitorRuntime {
         }
     }
 
+    func dismissActionProblem() {
+        actionProblem = nil
+    }
+
     func openDownloads() {
         do {
             try FileManager.default.createDirectory(at: location.root, withIntermediateDirectories: true)
@@ -198,9 +220,10 @@ final class MonitorRuntime {
     func reveal(_ receipt: DownloadReceipt) {
         let folder = location.root.appendingPathComponent(receipt.directoryName, isDirectory: true)
         if FileManager.default.fileExists(atPath: folder.path) {
+            actionProblem = nil
             NSWorkspace.shared.activateFileViewerSelecting([folder])
         } else {
-            openDownloads()
+            actionProblem = "在下载目录中找不到「\(receipt.directoryName)」。可从在线目录重新获取 PSD。"
         }
     }
 
@@ -208,7 +231,7 @@ final class MonitorRuntime {
         guard automatic, !isWorking else { return }
         let now = Date.now
         let shouldReadCatalog = now >= nextCatalogCheck
-        if shouldReadCatalog || runnableJobs.contains(where: { ($0.retryAt ?? .distantPast) <= now }) {
+        if now >= nextCheck || runnableJobs.contains(where: { ($0.retryAt ?? .distantPast) <= now }) {
             begin(checkCatalog: shouldReadCatalog, downloads: .automatic)
         } else {
             armTimer()
@@ -224,7 +247,7 @@ final class MonitorRuntime {
         timer = nil
         guard automatic, !isWorking else { return }
         let retry = runnableJobs.map { $0.retryAt ?? .now }.min() ?? .distantFuture
-        let deadline = max(min(nextCatalogCheck, retry), Date.now.addingTimeInterval(0.1))
+        let deadline = max(min(nextCheck, retry), Date.now.addingTimeInterval(0.1))
         let next = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
@@ -271,13 +294,20 @@ final class MonitorRuntime {
                 operation = nil
                 armTimer()
             }
-            if checkCatalog { await updateCatalog() }
+            if checkCatalog {
+                await updateCatalog()
+            } else if downloads == .automatic, let gaps = state.revisionGaps,
+                      let retry = gaps.retryAt, retry <= .now, problem == nil {
+                await retryRevisions(gaps.failedURLs)
+            }
             await sendChangeNotifications()
 
             let installer = PSDInstaller(apple: apple, location: location, pendingImages: pendingImages)
             if downloads != .requested {
                 let jobs = runnableJobs.filter { downloads == .all || ($0.retryAt ?? .distantPast) <= .now }
                 for job in jobs {
+                    // Let an overdue scan run between background downloads.
+                    if downloads == .automatic && nextCheck <= .now { break }
                     let requested = requestedProducts.remove(job.product.id) != nil
                     guard requested || downloads != .automatic || automatic else { continue }
                     await install(job, using: installer)
@@ -339,6 +369,19 @@ final class MonitorRuntime {
         } catch {
             catalogProblem = error.localizedDescription
             nextCatalogCheck = Date.now.addingTimeInterval(600)
+        }
+    }
+
+    private func retryRevisions(_ urls: Set<URL>) async {
+        operation = "正在重试资源版本查询"
+        let scan = await apple.probeRevisions(for: urls)
+        var next = state
+        next.recordRevisions(scan, at: .now)
+        do {
+            try commit(next)
+        } catch {
+            storageProblem = error.localizedDescription
+            nextCatalogCheck = .now.addingTimeInterval(600)
         }
     }
 

@@ -75,11 +75,15 @@ struct AssetRevision: Codable, Equatable, Sendable {
     let bytes: Int64?
 
     init(tag: String?, modified: String?, bytes: Int64?) {
-        self.tag = tag.map { value in
-            let trimmed = value.trimmingCharacters(in: .whitespaces)
-            return trimmed.hasPrefix("W/") ? String(trimmed.dropFirst(2)) : trimmed
+        self.tag = tag.flatMap { value in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = trimmed.hasPrefix("W/") ? String(trimmed.dropFirst(2)) : trimmed
+            return normalized.isEmpty ? nil : normalized
         }
-        self.modified = modified
+        self.modified = modified.flatMap { value in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
         self.bytes = bytes
     }
 
@@ -196,10 +200,34 @@ enum CatalogParser {
 
 }
 
+struct CatalogScan: Sendable {
+    let products: [BezelProduct]
+    let failedURLs: Set<URL>
+    let unversionedURLs: Set<URL>
+}
+
+struct RevisionScan: Sendable {
+    let revisions: [URL: AssetRevision]
+    let failedURLs: Set<URL>
+    let unversionedURLs: Set<URL>
+}
+
+private enum RevisionProbe: Sendable {
+    case versioned(AssetRevision)
+    case unversioned
+    case failed
+}
+
 private final class AppleRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(request.url.map(AppleBezels.isAppleHTTPS) == true ? request : nil)
+        guard request.url.map(AppleBezels.isAppleHTTPS) == true else {
+            completionHandler(nil)
+            return
+        }
+        var redirected = request
+        if task.originalRequest?.httpMethod == "HEAD" { redirected.httpMethod = "HEAD" }
+        completionHandler(redirected)
     }
 }
 
@@ -214,7 +242,7 @@ struct AppleClient: Sendable {
         session = URLSession(configuration: configuration, delegate: AppleRedirects(), delegateQueue: nil)
     }
 
-    func catalog() async throws -> [BezelProduct] {
+    func catalog() async throws -> CatalogScan {
         var request = URLRequest(url: AppleBezels.page, timeoutInterval: 25)
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
@@ -225,22 +253,33 @@ struct AppleClient: Sendable {
         catch { throw BezelError.invalidCatalog }
 
         let urls = Set(products.flatMap { $0.assets.map(\.url) })
-        let revisions = await withTaskGroup(of: (URL, AssetRevision?).self, returning: [URL: AssetRevision].self) { group in
+        let scan = await probeRevisions(for: urls)
+        try Task.checkCancellation()
+        let enriched = products.map { product in
+            BezelProduct(name: product.name, assets: product.assets.map { BezelAsset(url: $0.url, revision: scan.revisions[$0.url]) })
+        }
+        return CatalogScan(products: enriched, failedURLs: scan.failedURLs, unversionedURLs: scan.unversionedURLs)
+    }
+
+    func probeRevisions(for urls: Set<URL>) async -> RevisionScan {
+        await withTaskGroup(of: (URL, RevisionProbe).self) { group in
             var pending = urls.makeIterator()
             for _ in 0..<5 {
                 guard let url = pending.next() else { break }
                 group.addTask { (url, await revision(for: url)) }
             }
-            var results: [URL: AssetRevision] = [:]
-            for await (url, revision) in group {
-                results[url] = revision
+            var revisions: [URL: AssetRevision] = [:]
+            var failedURLs: Set<URL> = []
+            var unversionedURLs: Set<URL> = []
+            for await (url, probe) in group {
+                switch probe {
+                case .versioned(let revision): revisions[url] = revision
+                case .failed: failedURLs.insert(url)
+                case .unversioned: unversionedURLs.insert(url)
+                }
                 if let nextURL = pending.next() { group.addTask { (nextURL, await self.revision(for: nextURL)) } }
             }
-            return results
-        }
-
-        return products.map { product in
-            BezelProduct(name: product.name, assets: product.assets.map { BezelAsset(url: $0.url, revision: revisions[$0.url]) })
+            return RevisionScan(revisions: revisions, failedURLs: failedURLs, unversionedURLs: unversionedURLs)
         }
     }
 
@@ -261,14 +300,18 @@ struct AppleClient: Sendable {
         }
     }
 
-    private func revision(for url: URL) async -> AssetRevision? {
+    private func revision(for url: URL) async -> RevisionProbe {
+        guard !Task.isCancelled, AppleBezels.isAppleHTTPS(url) else { return .failed }
         var request = URLRequest(url: url, timeoutInterval: 10)
         request.httpMethod = "HEAD"
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        guard let (_, response) = try? await session.data(for: request), let http = try? validate(response),
-              http.mimeType != "text/html" else { return nil }
-        return AssetRevision(http)
+        guard let (_, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse, let finalURL = http.url, AppleBezels.isAppleHTTPS(finalURL) else { return .failed }
+        if http.statusCode == 405 || http.statusCode == 501 { return .unversioned }
+        guard http.statusCode == 200, http.mimeType != "text/html", http.mimeType != "application/xhtml+xml" else { return .failed }
+        guard let revision = AssetRevision(http) else { return .unversioned }
+        return .versioned(revision)
     }
 
     private func validate(_ response: URLResponse) throws -> HTTPURLResponse {

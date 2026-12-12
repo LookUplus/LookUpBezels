@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 @main
 struct RegressionChecks {
@@ -62,7 +63,8 @@ struct RegressionChecks {
         let source = scratch.appendingPathComponent("source")
         let nested = source.appendingPathComponent("Black")
         try files.createDirectory(at: nested, withIntermediateDirectories: true)
-        let psd = Data([0x38, 0x42, 0x50, 0x53, 0, 1] + Array(repeating: 0, count: 20))
+        try checkPSDStructure(in: scratch)
+        let psd = PSDFixture.rgb
         try psd.write(to: nested.appendingPathComponent("Example.PsD"))
         try Data("PNG".utf8).write(to: nested.appendingPathComponent("preview.png"))
         try Data("invalid".utf8).write(to: source.appendingPathComponent("Malformed.psd"))
@@ -149,6 +151,46 @@ struct RegressionChecks {
         let path = scratch.appendingPathComponent(file)
         try (plist + footer).write(to: path)
         return path
+    }
+
+    private static func checkPSDStructure(in scratch: URL) throws {
+        let rgb = PSDFixture.rgb
+        let decoded = CGImageSourceCreateWithData(rgb as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        try require(decoded?.width == 1 && decoded?.height == 1, "Verify the PSD fixture independently with ImageIO")
+
+        func accepted(_ bytes: Data, name: String) throws -> Bool {
+            let file = scratch.appendingPathComponent(name).appendingPathExtension("psd")
+            try bytes.write(to: file)
+            do {
+                return try PSDArchive.extract(file, fileName: file.lastPathComponent, into: scratch.appendingPathComponent("validated"),
+                                              scratch: scratch) == 1
+            } catch BezelError.unexpectedDownload { return false }
+        }
+
+        let sections = rgb.prefix(38)
+        let rle = sections + Data([0, 1, 0, 2, 0, 2, 0, 2, 0, 255, 0, 0, 0, 0])
+        let zipped = sections + Data([0, 2, 120, 156, 251, 207, 192, 0, 0, 3, 0, 1, 0])
+        let layeredWithPreview = PSDFixture.layered + rgb.suffix(from: 38)
+        for (name, data) in [("raw", rgb), ("rle", rle), ("zipped", zipped), ("layers", PSDFixture.layered),
+                             ("tagged-layers", PSDFixture.taggedLayers), ("layers-and-preview", layeredWithPreview)] {
+            try require(try accepted(data, name: name), "Preserve a valid \(name) PSD")
+        }
+
+        func changing(_ index: Int, to value: UInt8) -> Data {
+            var result = rgb
+            result[index] = value
+            return result
+        }
+        let invalid: [(String, Data)] = [
+            ("header-only", rgb.prefix(26)), ("zero-width", changing(21, to: 0)),
+            ("too-many-channels", changing(13, to: 57)), ("unknown-depth", changing(23, to: 3)),
+            ("resource-past-end", changing(30, to: 255)), ("missing-pixel", rgb.dropLast()),
+            ("truncated-rows", rle.dropLast()), ("truncated-zlib-header", zipped.prefix(41)),
+            ("truncated-layer-section", PSDFixture.layered.dropLast())
+        ]
+        for (name, data) in invalid {
+            try require(try !accepted(data, name: name), "Reject \(name) before publishing a PSD")
+        }
     }
 
     private static func runTar(arguments: [String]) throws {

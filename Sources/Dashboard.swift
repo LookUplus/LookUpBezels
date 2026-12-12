@@ -88,7 +88,14 @@ struct BezelDashboard: View {
                             statusMessage(problem, symbol: "exclamationmark.circle", tint: BezelTheme.warning)
                         }
                         if let problem = monitor.actionProblem, problem != monitor.problem {
-                            statusMessage(problem, symbol: "exclamationmark.circle", tint: BezelTheme.warning)
+                            HStack {
+                                statusMessage(problem, symbol: "exclamationmark.circle", tint: BezelTheme.warning)
+                                Button(action: monitor.dismissActionProblem) { Image(systemName: "xmark.circle.fill") }
+                                    .buttonStyle(.plain).accessibilityLabel("关闭提示")
+                            }
+                        }
+                        if let notice = monitor.revisionNotice, selection.page == .catalog || selection.page == .overview {
+                            statusMessage(notice, symbol: "exclamationmark.triangle", tint: BezelTheme.warning)
                         }
                         switch selection.page {
                         case .overview: overview
@@ -238,7 +245,7 @@ struct BezelDashboard: View {
                 Text(heroTitle).font(.system(size: 23, weight: .bold)).foregroundStyle(.white).lineLimit(2)
 
                 HStack(alignment: .top, spacing: 24) {
-                    heroDate("上次成功检查", date: monitor.state.lastCatalogCheck, placeholder: "等待首次检查")
+                    heroDate("上次目录检查", date: monitor.state.lastCatalogCheck, placeholder: "等待首次检查")
                     heroDate("下次检查", date: monitor.scheduledCheck, placeholder: "已暂停")
                 }
             }
@@ -254,7 +261,11 @@ struct BezelDashboard: View {
         if let operation = monitor.operation { return operation }
         if monitor.problem != nil { return "等待重新检查" }
         if monitor.state.lastCatalogCheck == nil { return "准备建立目录基线" }
-        return monitor.automatic ? "后台监控中" : "监控已暂停"
+        guard monitor.automatic else { return "监控已暂停" }
+        if let gaps = monitor.state.revisionGaps {
+            return gaps.failedURLs.isEmpty ? "部分资源缺少版本信息" : "资源版本待复查"
+        }
+        return "后台监控中"
     }
 
     private func heroDate(_ label: String, date: Date?, placeholder: String) -> some View {
@@ -327,7 +338,7 @@ struct BezelDashboard: View {
                     .buttonStyle(.plain).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(BezelTheme.coralInk)
                     .padding(.top, 3)
             } else {
-                Text("关闭窗口后继续在后台检查。")
+                Text(monitor.automatic ? "关闭窗口后继续在后台检查。" : "自动检查已暂停，可手动检查。")
                     .font(.system(size: 11.5)).foregroundStyle(BezelTheme.muted)
                     .padding(.top, 3)
             }

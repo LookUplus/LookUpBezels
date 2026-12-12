@@ -106,7 +106,16 @@ struct ProductCatalogView: View {
     private func productRow(_ product: BezelProduct, missing: Bool, queued: Bool) -> some View {
         HStack(spacing: 11) {
             BezelGlyph(symbol: product.family.icon, tint: BezelTheme.lavender, fill: BezelTheme.neutralWash)
-            Text(product.name).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(product.name).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                if !missing, let gaps = monitor.state.revisionGaps {
+                    if !product.urls.isDisjoint(with: gaps.failedURLs) {
+                        Text("版本查询失败").font(.system(size: 11.5)).foregroundStyle(BezelTheme.warning)
+                    } else if !product.urls.isDisjoint(with: gaps.unversionedURLs) {
+                        Text("缺少版本信息").font(.system(size: 11.5)).foregroundStyle(BezelTheme.muted)
+                    }
+                }
+            }
             Spacer(minLength: 6)
             if missing {
                 Text("待确认下架").font(.system(size: 11.5)).foregroundStyle(BezelTheme.warning)

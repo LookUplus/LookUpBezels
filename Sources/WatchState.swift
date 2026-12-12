@@ -53,13 +53,35 @@ struct BezelEvent: Identifiable, Codable, Sendable {
     var download: DownloadReceipt?
 }
 
+struct RevisionGaps: Codable, Sendable {
+    let failedURLs: Set<URL>
+    let unversionedURLs: Set<URL>
+    let retryAt: Date?
+    private let attempts: Int
+
+    init?(failed: Set<URL>, unversioned: Set<URL>, at date: Date, previous: RevisionGaps? = nil) {
+        guard !failed.isEmpty || !unversioned.isEmpty else { return nil }
+        failedURLs = failed
+        unversionedURLs = unversioned
+        let minutes = [10, 30, 60, 180, 360]
+        attempts = previous.map { min(max(0, $0.attempts), minutes.count - 2) + 1 } ?? 0
+        retryAt = failed.isEmpty ? nil : date.addingTimeInterval(TimeInterval(minutes[attempts] * 60))
+    }
+}
+
 struct WatchState: Codable, Sendable {
     var products: [BezelProduct] = []
     var lastCatalogCheck: Date?
+    var revisionGaps: RevisionGaps?
     var suspectedRemovals: Set<String> = []
     var jobs: [DownloadJob] = []
     var events: [BezelEvent] = []
     var unsentNotifications: Set<UUID> = []
+
+    mutating func recordCatalog(_ scan: CatalogScan, at date: Date) {
+        recordCatalog(scan.products, at: date)
+        revisionGaps = RevisionGaps(failed: scan.failedURLs, unversioned: scan.unversionedURLs, at: date)
+    }
 
     mutating func recordCatalog(_ observed: [BezelProduct], at date: Date) {
         defer { lastCatalogCheck = date }
@@ -81,28 +103,7 @@ struct WatchState: Codable, Sendable {
 
             if let prior {
                 matched.insert(prior.id)
-                let oldAssets = Dictionary(prior.assets.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
-                var hasUpdate = product.urls != prior.urls
-                for index in product.assets.indices {
-                    let asset = product.assets[index]
-                    guard let previous = oldAssets[asset.url]?.revision else { continue }
-                    if let current = asset.revision, current.differs(from: previous) {
-                        // After a confirmed change, missing validators belong to the previous file.
-                        hasUpdate = true
-                    } else {
-                        product.assets[index].revision = asset.revision?.fillingMissingFields(from: previous) ?? previous
-                    }
-                }
-
-                if hasUpdate {
-                    let kind: ChangeKind = jobs.contains { $0.product.id == prior.id && $0.kind == .added } ? .added : .updated
-                    jobs.removeAll { $0.product.id == prior.id }
-                    enqueue(product, kind: kind, at: date)
-                } else {
-                    for index in jobs.indices where jobs[index].product.id == prior.id {
-                        jobs[index].product = product
-                    }
-                }
+                reconcile(&product, with: prior, at: date)
             } else {
                 enqueue(product, kind: .added, at: date)
             }
@@ -121,6 +122,52 @@ struct WatchState: Codable, Sendable {
         }
         suspectedRemovals = missing
         products = next
+    }
+
+    // A metadata-only retry is not a second observation of the product listing.
+    mutating func recordRevisions(_ scan: RevisionScan, at date: Date) {
+        guard let gaps = revisionGaps else { return }
+        for index in products.indices {
+            let previous = products[index]
+            guard !suspectedRemovals.contains(previous.id),
+                  !previous.urls.isDisjoint(with: scan.revisions.keys) else { continue }
+            var product = previous
+            for asset in product.assets.indices {
+                if let revision = scan.revisions[product.assets[asset].url] {
+                    product.assets[asset].revision = revision
+                }
+            }
+            reconcile(&product, with: previous, at: date)
+            products[index] = product
+        }
+        revisionGaps = RevisionGaps(failed: scan.failedURLs,
+                                    unversioned: gaps.unversionedURLs.union(scan.unversionedURLs),
+                                    at: date, previous: gaps)
+    }
+
+    private mutating func reconcile(_ product: inout BezelProduct, with prior: BezelProduct, at date: Date) {
+        let oldAssets = Dictionary(prior.assets.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+        var hasUpdate = product.urls != prior.urls
+        for index in product.assets.indices {
+            let asset = product.assets[index]
+            guard let previous = oldAssets[asset.url]?.revision else { continue }
+            if let current = asset.revision, current.differs(from: previous) {
+                // After a confirmed change, missing validators belong to the previous file.
+                hasUpdate = true
+            } else {
+                product.assets[index].revision = asset.revision?.fillingMissingFields(from: previous) ?? previous
+            }
+        }
+
+        if hasUpdate {
+            let kind: ChangeKind = jobs.contains { $0.product.id == prior.id && $0.kind == .added } ? .added : .updated
+            jobs.removeAll { $0.product.id == prior.id }
+            enqueue(product, kind: kind, at: date)
+        } else {
+            for index in jobs.indices where jobs[index].product.id == prior.id {
+                jobs[index].product = product
+            }
+        }
     }
 
     mutating func enqueue(_ product: BezelProduct, kind: ChangeKind, at date: Date) {

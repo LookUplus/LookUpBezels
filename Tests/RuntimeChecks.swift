@@ -4,7 +4,7 @@ import Foundation
 private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
     static let firstRequest = DispatchSemaphore(value: 0)
     static let finishFirst = DispatchSemaphore(value: 0)
-    static let photoshopFile = Data([0x38, 0x42, 0x50, 0x53, 0, 1] + Array(repeating: 0, count: 20))
+    static let photoshopFile = PSDFixture.rgb
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }

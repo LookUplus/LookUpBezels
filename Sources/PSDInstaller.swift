@@ -211,8 +211,107 @@ enum PSDArchive {
     private static func isPSD(_ file: URL) throws -> Bool {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
-        let header = try handle.read(upToCount: 26)
-        return header?.count == 26 && header?.prefix(6) == Data([0x38, 0x42, 0x50, 0x53, 0, 1])
+        let fileSize = try handle.seekToEnd()
+        try handle.seek(toOffset: 0)
+        guard let header = try handle.read(upToCount: 26), header.count == 26,
+              header.prefix(6).elementsEqual([0x38, 0x42, 0x50, 0x53, 0, 1]),
+              header[6..<12].allSatisfy({ $0 == 0 }) else { return false }
+        let channels = bigEndianValue(header[12..<14])
+        let height = bigEndianValue(header[14..<18])
+        let width = bigEndianValue(header[18..<22])
+        let depth = bigEndianValue(header[22..<24])
+        let colorMode = bigEndianValue(header[24..<26])
+        guard (1...56).contains(channels), (1...30_000).contains(width), (1...30_000).contains(height),
+              [1, 8, 16, 32].contains(depth), [0, 1, 2, 3, 4, 7, 8, 9].contains(colorMode) else { return false }
+
+        // The color, image resources and layer/mask sections each start with a 32-bit length.
+        var offset: UInt64 = 26
+        for section in 0..<3 {
+            guard offset <= fileSize, fileSize - offset >= 4,
+                  let field = try handle.read(upToCount: 4), field.count == 4 else { return false }
+            offset += 4
+            let length = bigEndianValue(field)
+            guard length <= fileSize - offset else { return false }
+            if section == 2, offset + length == fileSize {
+                // A layered PSD saved without a merged preview can end at this boundary.
+                return try containsLayerRecords(handle, start: offset, length: length)
+            }
+            offset += length
+            try handle.seek(toOffset: offset)
+        }
+
+        guard fileSize - offset >= 2, let field = try handle.read(upToCount: 2), field.count == 2 else { return false }
+        let available = fileSize - offset - 2
+        let rows = channels * height
+        switch bigEndianValue(field) {
+        case 0:
+            let bytesPerRow = (width * depth + 7) / 8
+            return available >= rows * bytesPerRow
+        case 1:
+            // PackBits stores a 16-bit compressed length per row per channel.
+            let tableSize = rows * 2
+            guard tableSize <= available else { return false }
+            var compressedBytes = available - tableSize
+            var remaining = tableSize
+            while remaining > 0 {
+                let chunkSize = Int(min(remaining, 16_384))
+                guard let table = try handle.read(upToCount: chunkSize), table.count == chunkSize else { return false }
+                for row in stride(from: 0, to: chunkSize, by: 2) {
+                    let length = UInt64(table[row]) << 8 | UInt64(table[row + 1])
+                    guard length >= 2, length <= compressedBytes else { return false }
+                    compressedBytes -= length
+                }
+                remaining -= UInt64(chunkSize)
+            }
+            return true
+        case 2, 3:
+            // Check the zlib framing without inflating potentially gigabytes of image data.
+            guard available >= 8, let prefix = try handle.read(upToCount: 2), prefix.count == 2 else { return false }
+            return prefix[0] & 0x0F == 8 && prefix[0] >> 4 <= 7 && bigEndianValue(prefix) % 31 == 0
+        default:
+            return false
+        }
+    }
+
+    private static func bigEndianValue(_ bytes: Data.SubSequence) -> UInt64 {
+        bytes.reduce(0) { $0 << 8 | UInt64($1) }
+    }
+
+    private static func containsLayerRecords(_ handle: FileHandle, start: UInt64, length: UInt64) throws -> Bool {
+        guard length >= 6, let field = try handle.read(upToCount: 4), field.count == 4 else { return false }
+        let layerInfo = bigEndianValue(field)
+        guard layerInfo <= length - 4 else { return false }
+
+        func hasRecords(in bytes: UInt64) throws -> Bool {
+            guard bytes >= 2, let count = try handle.read(upToCount: 2), count.count == 2 else { return false }
+            let layers = abs(Int(Int16(bitPattern: UInt16(bigEndianValue(count)))))
+            // Even a layer with no channel records has 34 fixed bytes before its extra data.
+            return layers > 0 && UInt64(layers) <= (bytes - 2) / 34
+        }
+        if try hasRecords(in: layerInfo) { return true }
+
+        // High-depth documents may store all layers in tagged blocks after the global mask.
+        let end = start + length
+        var offset = start + 4 + layerInfo
+        try handle.seek(toOffset: offset)
+        guard end - offset >= 4, let mask = try handle.read(upToCount: 4), mask.count == 4,
+              bigEndianValue(mask) <= end - offset - 4 else { return false }
+        offset += 4 + bigEndianValue(mask)
+        while end - offset >= 12 {
+            try handle.seek(toOffset: offset)
+            guard let block = try handle.read(upToCount: 12), block.count == 12,
+                  ["8BIM", "8B64"].contains(String(decoding: block.prefix(4), as: UTF8.self)) else { return false }
+            let size = bigEndianValue(block[8..<12])
+            offset += 12
+            guard size <= end - offset else { return false }
+            let key = String(decoding: block[4..<8], as: UTF8.self)
+            if ["Layr", "Lr16", "Lr32"].contains(key), try hasRecords(in: size) { return true }
+            // Top-level additional-layer blocks are padded to four bytes.
+            let padded = (size + 3) & ~UInt64(3)
+            guard padded <= end - offset else { return false }
+            offset += padded
+        }
+        return false
     }
 
     private static func collectPSDs(in root: URL, to destination: URL, move: Bool) throws -> Int {
