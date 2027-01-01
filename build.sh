@@ -19,7 +19,19 @@ cp "$project_dir/LoginItem/Info.plist" "$login_bundle/Contents/Info.plist"
 
 "$swiftc_path" "${swift_options[@]}" -target "$(uname -m)-apple-macosx14.0" \
     "$project_dir/Tools/MakeIcon.swift" -o "$build_dir/make-icon"
-"$build_dir/make-icon" "$bundle/Contents/Resources/AppIcon.icns"
+"$build_dir/make-icon" "$build_dir/AppIcon.icon"
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+xcrun actool "$build_dir/AppIcon.icon" --compile "$bundle/Contents/Resources" \
+    --platform macosx --target-device mac --minimum-deployment-target 14.0 --app-icon AppIcon \
+    --output-partial-info-plist "$build_dir/icon-info.plist" --output-format human-readable-text
+icon_name=$(/usr/bin/plutil -extract CFBundleIconName raw "$build_dir/icon-info.plist")
+icon_file=$(/usr/bin/plutil -extract CFBundleIconFile raw "$build_dir/icon-info.plist" 2>/dev/null || true)
+/usr/bin/plutil -remove CFBundleIconName "$bundle/Contents/Info.plist" 2>/dev/null || true
+/usr/bin/plutil -insert CFBundleIconName -string "$icon_name" "$bundle/Contents/Info.plist"
+if [[ -n "$icon_file" ]]; then
+    /usr/bin/plutil -remove CFBundleIconFile "$bundle/Contents/Info.plist" 2>/dev/null || true
+    /usr/bin/plutil -insert CFBundleIconFile -string "$icon_file" "$bundle/Contents/Info.plist"
+fi
 
 for arch in arm64 x86_64; do
     printf 'Compiling %s\n' "$arch"

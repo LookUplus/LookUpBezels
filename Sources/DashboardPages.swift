@@ -300,6 +300,22 @@ struct MonitorSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 0) {
+                setting("界面外观", detail: "跟随 macOS 系统，或固定使用浅色 / 深色模式。", symbol: "circle.lefthalf.righthalf.filled") {
+                    Picker("界面外观", selection: Binding<String>(
+                        get: { UserDefaults.standard.string(forKey: "appearance.v1") ?? "system" },
+                        set: { raw in
+                            UserDefaults.standard.set(raw, forKey: "appearance.v1")
+                            BezelAppearanceMode(rawValue: raw)?.apply()
+                        }
+                    )) {
+                        Text("跟随系统").tag("system")
+                        Text("浅色模式").tag("light")
+                        Text("深色模式").tag("dark")
+                    }
+                    .labelsHidden()
+                    .frame(width: 116)
+                }
+                Divider().padding(.horizontal, 16)
                 setting("自动检查", detail: "在当前 macOS 登录会话内，关闭窗口后仍会运行。", symbol: "clock.arrow.circlepath") {
                     Toggle("自动检查", isOn: Binding(get: { monitor.automatic }, set: monitor.setAutomatic))
                         .toggleStyle(.switch).labelsHidden()

@@ -111,6 +111,7 @@ struct BezelDashboard: View {
                 }
                 .id(selection.page)
             }
+            .tint(BezelTheme.coral)
             .background(BezelTheme.canvas)
         }
         .foregroundStyle(BezelTheme.ink)
@@ -140,10 +141,10 @@ struct BezelDashboard: View {
                 } label: {
                     Label(page.label, systemImage: page.symbol)
                         .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? BezelTheme.coralInk : BezelTheme.muted)
+                        .foregroundStyle(selected ? BezelTheme.coralInk : BezelTheme.ink)
                         .padding(.horizontal, 12)
-                        .frame(maxWidth: .infinity, minHeight: 39, alignment: .leading)
-                        .background(selected ? BezelTheme.coralWash : .clear, in: RoundedRectangle(cornerRadius: 9))
+                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                        .background(selected ? BezelTheme.coralWash : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

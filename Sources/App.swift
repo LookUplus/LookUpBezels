@@ -21,6 +21,7 @@ private final class BezelAppDelegate: NSObject, NSApplicationDelegate, UNUserNot
     private var window: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        BezelAppearanceMode.load().apply()
         UNUserNotificationCenter.current().delegate = self
         monitor.start()
         if !ProcessInfo.processInfo.arguments.contains("--background") { showWindow() }
@@ -79,7 +80,11 @@ private final class BezelAppDelegate: NSObject, NSApplicationDelegate, UNUserNot
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.contentMinSize = NSSize(width: 900, height: 590)
-        window.backgroundColor = .windowBackgroundColor
+        window.backgroundColor = NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                ? NSColor(srgbRed: 0x1F / 255.0, green: 0x22 / 255.0, blue: 0x30 / 255.0, alpha: 1)
+                : NSColor(srgbRed: 0xF2 / 255.0, green: 0xF1 / 255.0, blue: 0xF6 / 255.0, alpha: 1)
+        }
         window.contentView = NSHostingView(rootView: BezelDashboard(monitor: monitor, selection: selection))
         window.center()
         window.setFrameAutosaveName("LookUpBezelsMainWindow")

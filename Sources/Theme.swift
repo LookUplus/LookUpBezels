@@ -2,17 +2,17 @@ import AppKit
 import SwiftUI
 
 enum BezelTheme {
-    static let canvas = color(0xF3F1F6, 0x1F2230)
-    static let sidebar = color(0xFAF9FC, 0x262938)
-    static let surface = color(0xFFFFFF, 0x2C3042)
-    static let border = color(0xE5E0EC, 0x44485C)
-    static let ink = color(0x2D3142, 0xF2F0F7)
-    static let muted = color(0x626375, 0xC6C3D4)
+    static let canvas = color(0xF2F1F6, 0x1F2230)
+    static let sidebar = color(0xF8F7FB, 0x252837)
+    static let surface = color(0xFFFFFF, 0x2D3142)
+    static let border = color(0xE2DFE9, 0x44485B)
+    static let ink = color(0x2D3142, 0xF2F1F6)
+    static let muted = color(0x585967, 0xC6C8D8)
     static let graphite = color(0x2D3142, 0x2D3142)
     static let coral = color(0xEF8354, 0xEF8354)
-    static let coralInk = color(0x8B4127, 0xFFBD9D)
-    static let coralWash = color(0xFBE7DD, 0x513B3D)
-    static let neutralWash = color(0xEFECF5, 0x393D50)
+    static let coralInk = color(0x864128, 0xFFB496)
+    static let coralWash = color(0xFCE6DD, 0x503A3B)
+    static let neutralWash = color(0xECE9F2, 0x3B4055)
     static let lavender = color(0x69568D, 0xD1BFF7)
     static let jade = color(0x256B58, 0x8DDBC2)
     static let jadeWash = color(0xE1F3EA, 0x2D4947)
@@ -36,7 +36,7 @@ struct BezelButton: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: small ? 8 : 10)
+        let shape = RoundedRectangle(cornerRadius: small ? 8 : 10, style: .continuous)
         configuration.label
             .font(.system(size: small ? 12 : 13, weight: .semibold))
             .foregroundStyle(prominent ? BezelTheme.graphite : BezelTheme.ink)
@@ -44,14 +44,14 @@ struct BezelButton: ButtonStyle {
             .padding(.vertical, small ? 6 : 9)
             .background(prominent ? BezelTheme.coral : BezelTheme.surface, in: shape)
             .overlay { shape.strokeBorder(prominent ? .clear : BezelTheme.border, lineWidth: 1) }
-            .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.48)
+            .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.48)
             .contentShape(shape)
     }
 }
 
 extension View {
-    func bezelPanel(radius: CGFloat = 17) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius)
+    func bezelPanel(radius: CGFloat = 16) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         return background(BezelTheme.surface, in: shape)
             .overlay { shape.strokeBorder(BezelTheme.border, lineWidth: 1).allowsHitTesting(false) }
     }
@@ -69,7 +69,7 @@ struct BezelGlyph: View {
             .symbolRenderingMode(.monochrome)
             .foregroundStyle(tint)
             .frame(width: size, height: size)
-            .background(fill, in: RoundedRectangle(cornerRadius: size * 0.27))
+            .background(fill, in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
             .accessibilityHidden(true)
     }
 }
@@ -120,5 +120,31 @@ struct WindowIllustration: View {
         }
         .accessibilityHidden(true)
         .allowsHitTesting(false)
+    }
+}
+
+
+enum BezelAppearanceMode: String, CaseIterable {
+    case system, light, dark
+
+    var label: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色模式"
+        case .dark: "深色模式"
+        }
+    }
+
+    @MainActor func apply() {
+        switch self {
+        case .system: NSApp.appearance = nil
+        case .light: NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+
+    static func load() -> BezelAppearanceMode {
+        UserDefaults.standard.string(forKey: "appearance.v1")
+            .flatMap(BezelAppearanceMode.init(rawValue:)) ?? .system
     }
 }

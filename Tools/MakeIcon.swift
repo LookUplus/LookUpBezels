@@ -1,90 +1,112 @@
 import AppKit
+import Foundation
+
+let size = 1024
+let space = CGColorSpace(name: CGColorSpace.sRGB)!
+
+func color(_ hex: UInt32, alpha: CGFloat = 1) -> CGColor {
+    CGColor(srgbRed: CGFloat((hex >> 16) & 255) / 255, green: CGFloat((hex >> 8) & 255) / 255,
+            blue: CGFloat(hex & 255) / 255, alpha: alpha)
+}
+
+func rounded(_ rect: CGRect, radius: CGFloat) -> CGPath {
+    CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+}
+
+func fill(_ ctx: CGContext, _ path: CGPath, _ hex: UInt32, alpha: CGFloat = 1) {
+    ctx.addPath(path)
+    ctx.setFillColor(color(hex, alpha: alpha))
+    ctx.fillPath()
+}
+
+func stroke(_ ctx: CGContext, _ path: CGPath, _ hex: UInt32, width: CGFloat, alpha: CGFloat = 1) {
+    ctx.addPath(path)
+    ctx.setLineWidth(width)
+    ctx.setLineJoin(.round)
+    ctx.setLineCap(.round)
+    ctx.setStrokeColor(color(hex, alpha: alpha))
+    ctx.strokePath()
+}
+
+func layer(_ assets: URL, _ filename: String, draw: (CGContext) -> Void) throws {
+    let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+                        space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    draw(ctx)
+    let png = NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(using: .png, properties: [:])!
+    try png.write(to: assets.appendingPathComponent(filename))
+}
 
 @main
-struct MakeIcon {
+struct BezelsIconGenerator {
     static func main() throws {
-        let output = URL(fileURLWithPath: CommandLine.arguments[1])
-        var representations = Data()
-        for (tag, pixels) in [("icp4", 16), ("icp5", 32), ("ic11", 32), ("ic12", 64),
-                              ("ic07", 128), ("ic08", 256), ("ic13", 256), ("ic09", 512),
-                              ("ic14", 512), ("ic10", 1024)] {
-            let image = draw(pixels: pixels)
-            representations.append(contentsOf: tag.utf8)
-            appendLength(image.count + 8, to: &representations)
-            representations.append(image)
+        let icon = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let assets = icon.appendingPathComponent("Assets", isDirectory: true)
+        try? FileManager.default.removeItem(at: icon)
+        try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+
+        try layer(assets, "Display.png") { ctx in
+            ctx.translateBy(x: 445, y: 600)
+            let outer = CGRect(x: -300, y: -190, width: 600, height: 396)
+            fill(ctx, rounded(outer, radius: 46), 0xECE9F2)
+            fill(ctx, rounded(outer.insetBy(dx: 14, dy: 14), radius: 34), 0x2A2E3F)
+            fill(ctx, rounded(CGRect(x: -262, y: -140, width: 148, height: 116), radius: 18), 0x3B4055)
+            fill(ctx, rounded(CGRect(x: -96, y: -140, width: 348, height: 36), radius: 14), 0x585967)
+            fill(ctx, rounded(CGRect(x: -96, y: -90, width: 268, height: 24), radius: 12), 0x44485B)
+            fill(ctx, rounded(CGRect(x: -262, y: -8, width: 514, height: 116), radius: 20), 0x303548)
+            stroke(ctx, rounded(CGRect(x: -246, y: 2, width: 118, height: 96), radius: 14), 0xEF8354, width: 5, alpha: 0.85)
+            stroke(ctx, rounded(CGRect(x: -110, y: 2, width: 118, height: 96), radius: 14), 0x9DA6B8, width: 4, alpha: 0.6)
+            fill(ctx, rounded(CGRect(x: -64, y: -226, width: 128, height: 44), radius: 10), 0xD9D5E6)
+            fill(ctx, rounded(CGRect(x: -144, y: -250, width: 288, height: 28), radius: 14), 0xECE9F2)
         }
-        var icon = Data("icns".utf8)
-        appendLength(representations.count + 8, to: &icon)
-        icon.append(representations)
-        try icon.write(to: output)
-    }
 
-    private static func appendLength(_ length: Int, to data: inout Data) {
-        var encoded = UInt32(length).bigEndian
-        withUnsafeBytes(of: &encoded) { data.append(contentsOf: $0) }
-    }
+        try layer(assets, "Phone.png") { ctx in
+            ctx.translateBy(x: 678, y: 442)
+            ctx.rotate(by: -0.1)
+            let body = CGRect(x: -142, y: -232, width: 284, height: 464)
+            fill(ctx, rounded(body, radius: 58), 0xEF8354)
+            ctx.saveGState()
+            ctx.addPath(rounded(body, radius: 58))
+            ctx.clip()
+            let grad = CGGradient(colorsSpace: space,
+                                  colors: [color(0xF9A27F), color(0xEF8354), color(0xE06E40)] as CFArray,
+                                  locations: [0, 0.5, 1])!
+            ctx.drawLinearGradient(grad, start: CGPoint(x: -142, y: 232), end: CGPoint(x: 142, y: -232), options: [])
+            ctx.restoreGState()
+            fill(ctx, rounded(body.insetBy(dx: 15, dy: 15), radius: 44), 0x232736)
+            fill(ctx, rounded(CGRect(x: -48, y: 192, width: 96, height: 16), radius: 8), 0x2D3142)
+            stroke(ctx, rounded(CGRect(x: -102, y: -76, width: 204, height: 236), radius: 30), 0xEF8354, width: 9)
+            fill(ctx, rounded(CGRect(x: -76, y: -44, width: 152, height: 22), radius: 11), 0x585967)
+            fill(ctx, rounded(CGRect(x: -76, y: 0, width: 112, height: 20), radius: 10), 0x44485B)
+        }
 
-    private static func draw(pixels: Int) -> Data {
-        let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
-                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-                                     bytesPerRow: 0, bitsPerPixel: 0)!
-        NSGraphicsContext.saveGraphicsState()
-        defer { NSGraphicsContext.restoreGraphicsState() }
-        let graphics = NSGraphicsContext(bitmapImageRep: image)!
-        NSGraphicsContext.current = graphics
-        graphics.imageInterpolation = .high
-        let scale = Double(pixels) / 1024
-        graphics.cgContext.scaleBy(x: scale, y: scale)
-
-        let background = rounded(72, 72, 880, 880, radius: 206)
-        rgb(0x161827).withAlphaComponent(0.18).setFill()
-        rounded(72, 58, 880, 880, radius: 206).fill()
-        NSGradient(starting: rgb(0x4A4E66), ending: rgb(0x222534))?.draw(in: background, angle: -55)
-        rgb(0xC1BAD6).withAlphaComponent(0.28).setStroke()
-        background.lineWidth = 3
-        background.stroke()
-
-        let display = rounded(229, 356, 508, 337, radius: 58)
-        rgb(0x292C40).setFill()
-        display.fill()
-        rgb(0xDDD8F0).setStroke()
-        display.lineWidth = 26
-        display.stroke()
-        let screen = rounded(268, 395, 430, 259, radius: 25)
-        rgb(0x77788D).setStroke()
-        screen.lineWidth = 7
-        screen.stroke()
-        let stand = NSBezierPath()
-        stand.move(to: NSPoint(x: 215, y: 317))
-        stand.line(to: NSPoint(x: 739, y: 317))
-        stand.lineCapStyle = .round
-        stand.lineWidth = 14
-        rgb(0xB6B2CE).setStroke()
-        stand.stroke()
-
-        let phone = rounded(563, 259, 212, 369, radius: 48)
-        rgb(0x382D3A).setFill()
-        phone.fill()
-        rgb(0xFF9F75).setStroke()
-        phone.lineWidth = 25
-        phone.stroke()
-        let phoneScreen = rounded(595, 291, 148, 305, radius: 24)
-        rgb(0xD2846B).setStroke()
-        phoneScreen.lineWidth = 7
-        phoneScreen.stroke()
-        rgb(0xFFAD8A).setFill()
-        rounded(640, 559, 58, 10, radius: 5).fill()
-
-        return image.representation(using: .png, properties: [:])!
-    }
-
-    private static func rounded(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat,
-                                radius: CGFloat) -> NSBezierPath {
-        NSBezierPath(roundedRect: CGRect(x: x, y: y, width: width, height: height), xRadius: radius, yRadius: radius)
-    }
-
-    private static func rgb(_ hex: UInt32) -> NSColor {
-        NSColor(srgbRed: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255,
-                blue: Double(hex & 255) / 255, alpha: 1)
+        let manifest = """
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.34510,0.34902,0.40392,1.00000",
+                  "extended-srgb:0.17647,0.19216,0.25882,1.00000"
+                ]
+              }
+            },
+            { "appearance": "dark", "value": "system-dark" }
+          ],
+          "groups": [
+            {
+              "layers": [{ "image-name": "Phone.png", "name": "移动边框", "glass": false }],
+              "shadow": { "kind": "neutral", "opacity": 0.4 },
+              "specular": true
+            },
+            {
+              "layers": [{ "image-name": "Display.png", "name": "桌面显示器", "glass": false }],
+              "shadow": { "kind": "neutral", "opacity": 0.3 },
+              "specular": true
+            }
+          ],
+          "supported-platforms": { "squares": ["macOS"] }
+        }
+        """
+        try manifest.write(to: icon.appendingPathComponent("icon.json"), atomically: true, encoding: .utf8)
     }
 }
